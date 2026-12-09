@@ -1,5 +1,5 @@
 name: "AES Ohio Energy Usage"
-description: "Logs into AES Ohio (myprofile.aes-ohio.com), downloads your electricity usage, and imports it into Home Assistant's long-term statistics for the Energy Dashboard."
+description: "Downloads your electricity usage and imports it into Home Assistant"
 version: "0.2.6"
 slug: "ohio_aes"
 init: false
