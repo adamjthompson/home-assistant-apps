@@ -1,0 +1,76 @@
+name: Build CenterPoint Gas standalone image
+
+# Publishes the standalone (non-Supervisor) image for people running Home
+# Assistant Core in plain Docker:
+#   ghcr.io/adamjthompson/centerpoint-gas:<version> and :latest
+# One multi-arch tag (amd64 + arm64), so `docker pull` picks the right one.
+# The Supervisor add-on is unaffected; it still builds from ./Dockerfile.
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'centerpoint-gas/**'
+      - '!centerpoint-gas/**.md'
+      - '.github/workflows/centerpoint-gas-standalone.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: centerpoint-gas-standalone
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and push
+    # Only publish from the main repo, not from forks.
+    if: github.repository == 'adamjthompson/home-assistant-apps'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.2.2
+
+      - name: Get version from config.yaml
+        id: version
+        run: |
+          VERSION=$(grep '^version:' centerpoint-gas/config.yaml | sed 's/version: *"//' | sed 's/"//')
+          if [ -z "$VERSION" ]; then
+            echo "Could not read version from centerpoint-gas/config.yaml" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3.3.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3.2.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3.7.1
+
+      - name: Build and push
+        uses: docker/build-push-action@v6.9.0
+        with:
+          context: ./centerpoint-gas
+          file: ./centerpoint-gas/Dockerfile.standalone
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/centerpoint-gas:${{ steps.version.outputs.version }}
+            ghcr.io/${{ github.repository_owner }}/centerpoint-gas:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.title=CenterPoint Energy Gas Usage (standalone)
+            org.opencontainers.image.description=Imports CenterPoint Energy gas usage into Home Assistant long-term statistics, for Home Assistant Core without Supervisor.
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

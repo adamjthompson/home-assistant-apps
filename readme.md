@@ -21,5 +21,6 @@ Custom Home Assistant repository for my custom apps.
 ## Requirements
 
 - Home Assistant with Supervisor (HAOS or Supervised)
+  - Running Home Assistant in plain Docker instead? CenterPoint Energy Gas Usage is also published as a standalone image, `ghcr.io/adamjthompson/centerpoint-gas`. See its [README](centerpoint-gas/README.md#docker-image).
 - Mosquitto broker app
 - AdGuard Home or another local DNS server

@@ -139,6 +139,93 @@ or a plain Docker container without the add-on framework), `core.py` lets
 you run this same collector against your Core instance's regular API
 instead of installing it as a Supervisor add-on.
 
+### Docker image
+
+If your Home Assistant runs in plain Docker, the easiest route is the
+prebuilt image -- no need to clone this repo:
+
+```
+ghcr.io/adamjthompson/centerpoint-gas:latest
+```
+
+It's multi-arch (amd64 and arm64), so the same tag works on a PC/NAS or a
+Raspberry Pi. Pin a version tag (e.g. `:0.4.13`, matching this app's
+version in `config.yaml`) instead of `:latest` if you'd rather upgrade on
+your own schedule.
+
+**docker-compose:**
+
+```yaml
+services:
+  centerpoint-gas:
+    image: ghcr.io/adamjthompson/centerpoint-gas:latest
+    container_name: centerpoint-gas
+    restart: unless-stopped
+    environment:
+      HA_URL: "http://192.168.1.10:8123"
+      HA_TOKEN: "your-long-lived-access-token"
+      CENTERPOINT_USERNAME: "your-centerpoint-username"
+      CENTERPOINT_PASSWORD: "your-centerpoint-password"
+      GMAIL_ADDRESS: ""
+      GMAIL_APP_PASSWORD: ""
+      DELETE_2FA_EMAIL: "false"
+      CYCLES_BACK: "3"
+      RUN_INTERVAL_HOURS: "24"
+    volumes:
+      - ./centerpoint-gas-data:/data
+```
+
+**docker run:**
+
+```bash
+docker run -d --name centerpoint-gas --restart unless-stopped \
+  -e HA_URL="http://192.168.1.10:8123" \
+  -e HA_TOKEN="your-long-lived-access-token" \
+  -e CENTERPOINT_USERNAME="your-centerpoint-username" \
+  -e CENTERPOINT_PASSWORD="your-centerpoint-password" \
+  -v "$PWD/centerpoint-gas-data:/data" \
+  ghcr.io/adamjthompson/centerpoint-gas:latest
+```
+
+| Variable | Required | Default | Notes |
+|---|---|---|---|
+| `HA_URL` | yes | | Base URL of Home Assistant, as reachable *from this container* (see below) |
+| `HA_TOKEN` | yes | | Long-lived access token (**Profile → Security → Long-Lived Access Tokens**) |
+| `CENTERPOINT_USERNAME` | yes | | |
+| `CENTERPOINT_PASSWORD` | yes | | |
+| `GMAIL_ADDRESS` | no | | For reading the 2FA code; see "Login and 2FA" |
+| `GMAIL_APP_PASSWORD` | no | | |
+| `DELETE_2FA_EMAIL` | no | `false` | Literal `true` to enable |
+| `CYCLES_BACK` | no | `3` | 1-24 |
+| `RUN_INTERVAL_HOURS` | no | `24` | 1-168; the container runs once at start, then on this interval |
+
+Notes:
+
+- **`HA_URL` must be reachable from inside the container.** If Home
+  Assistant uses `network_mode: host` (the usual setup), use the host's LAN
+  IP, e.g. `http://192.168.1.10:8123`. `localhost` won't work, because it
+  refers to the CenterPoint container itself. If both containers share a
+  Docker network, you can use the HA service name, e.g.
+  `http://homeassistant:8123`.
+- **Mount `/data`.** The saved CenterPoint login session lives there.
+  Without a volume it's lost whenever the container is recreated, and every
+  run starts with a fresh login, which is much more likely to trigger 2FA.
+- **Configure Gmail for a new container.** A brand-new container has no
+  saved session, so the first login may well ask for a verification code.
+  Without `GMAIL_ADDRESS`/`GMAIL_APP_PASSWORD` that run fails and there's
+  no way to enter the code by hand.
+- To keep credentials out of your compose file, put the variables in an
+  `.env`-style file and use `env_file:` instead of `environment:`.
+- Missing or invalid settings stop the container right away with an error
+  in `docker logs centerpoint-gas`.
+- The image is a few hundred MB, mostly Chromium.
+
+### Running `core.py` directly
+
+Without Docker, you can run the collector from a clone of this repo
+(Python 3, `pip install -r requirements.txt`, and a system Chromium; set
+`CHROMIUM_PATH` if it isn't at `/usr/bin/chromium-browser`):
+
 ```bash
 export CENTERPOINT_USERNAME="your-centerpoint-username"
 export CENTERPOINT_PASSWORD="your-centerpoint-password"
@@ -156,9 +243,11 @@ python3 centerpoint-gas/core.py
   add-on -- as an environment variable, using the same names (uppercased).
   `DELETE_2FA_EMAIL` is read as the literal string `true`; anything else,
   including unset, leaves it off.
-- Run it on a schedule yourself (cron, systemd timer, etc.) -- there's no
-  built-in loop here the way the Supervisor add-on's `run.sh` provides one,
-  so `run_interval_hours` doesn't apply to this path.
+- Run it on a schedule yourself (cron, systemd timer, etc.) -- `core.py`
+  runs once and exits (the Docker image's `standalone.sh` and the add-on's
+  `run.sh` provide the loop), so `RUN_INTERVAL_HOURS` doesn't apply here.
+- The session file is written to `/data/centerpoint_state.json`, so that
+  directory must exist and be writable.
 
 `core.py` works by pointing the same collector at your Core instance's
 `/api` and `/api/websocket` endpoints instead of the Supervisor-proxied

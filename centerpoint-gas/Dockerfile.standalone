@@ -1,0 +1,43 @@
+# Standalone image for running the collector against a plain Home Assistant
+# Core install (e.g. HA in Docker) -- no Supervisor, no bashio.
+# Published to ghcr.io/adamjthompson/centerpoint-gas by
+# .github/workflows/centerpoint-gas-standalone.yml.
+#
+# The Supervisor add-on still builds from ./Dockerfile; this file is separate
+# because the add-on base images (s6 + bashio) expect a Supervisor to supply
+# options, which doesn't exist outside HAOS/Supervised.
+#
+# Debian (glibc), not Alpine: Playwright only ships manylinux wheels -- same
+# reason as the add-on's build.yaml.
+FROM debian:bookworm-slim
+
+# tini: PID 1 that forwards SIGTERM so `docker stop` doesn't wait out the
+#   long sleep in standalone.sh.
+# tzdata: the collector resolves Home Assistant's configured time zone with
+#   zoneinfo, which needs the system tz database.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 \
+    python3-pip \
+    chromium \
+    ca-certificates \
+    tzdata \
+    tini \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV CHROMIUM_PATH=/usr/bin/chromium \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip3 install --no-cache-dir --break-system-packages -r requirements.txt
+
+COPY centerpoint-gas.py core.py standalone.sh ./
+RUN chmod +x standalone.sh
+
+# Saved CenterPoint login session (centerpoint_state.json). Mount a volume
+# here so restarts reuse the session instead of re-triggering 2FA.
+VOLUME /data
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["/app/standalone.sh"]
