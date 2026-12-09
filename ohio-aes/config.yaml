@@ -1,7 +1,10 @@
 name: "AES Ohio Energy Usage"
 description: "Downloads your electricity usage and imports it into Home Assistant"
-version: "0.2.6"
+version: "0.2.7"
 slug: "ohio_aes"
+# Prebuilt by .github/workflows/build.yml for each version. Push the
+# version change and let that workflow finish before updating in HA.
+image: "ghcr.io/adamjthompson/ohio-aes-{arch}"
 init: false
 arch:
   - aarch64

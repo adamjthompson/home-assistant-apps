@@ -1,5 +1,10 @@
 # Changelog
 
+# 1.2.6
+
+- Home Assistant now downloads a prebuilt image instead of building the app on your device, so installs and updates are faster. No configuration changes.
+- Dropped the 32-bit architectures (armhf, armv7, i386), which Home Assistant no longer supports. Only aarch64 and amd64 are published.
+
 # 1.2.5
 - Added additional error code states
 

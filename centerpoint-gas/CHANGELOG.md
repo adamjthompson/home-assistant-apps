@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.14
+
+- Home Assistant now downloads a prebuilt image instead of building the app (including Chromium) on your device, so installs and updates are much faster. No configuration changes.
+
 ## 0.4.13
 
 - Bug fixes for login issues. 

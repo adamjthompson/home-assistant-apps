@@ -1,14 +1,14 @@
 name: "Litter Robot Proxy"
 description: "Local MQTT proxy for Litter Robot 3 Connect devices"
-version: "1.2.5"
+version: "1.2.6"
 slug: "litter_robot_proxy"
+# Prebuilt by .github/workflows/build.yml for each version. Push the
+# version change and let that workflow finish before updating in HA.
+image: "ghcr.io/adamjthompson/litter-robot-proxy-{arch}"
 init: false
 arch:
   - aarch64
   - amd64
-  - armhf
-  - armv7
-  - i386
 startup: "services"
 boot: "auto"
 ports:

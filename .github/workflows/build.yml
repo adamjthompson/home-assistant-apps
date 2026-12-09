@@ -1,71 +1,168 @@
-name: Build and Push App
+name: Build app images
+
+# Builds each app's image for each architecture and publishes it to GHCR:
+#   ghcr.io/adamjthompson/<app folder>-amd64:<version>
+#   ghcr.io/adamjthompson/<app folder>-aarch64:<version>
+# Each app's config.yaml `image:` points the Supervisor at these, so Home
+# Assistant downloads the image instead of building it on the user's device.
+#
+# A version's image is built once. A job whose app version is already
+# published skips the build, so a push only rebuilds apps whose `version`
+# changed, and an installed version's image never changes under it.
+# Run the workflow by hand with "force" to rebuild a version anyway.
+#
+# The base image for each arch comes from the app's build.yaml (build_from).
+#
+# The standalone CenterPoint Docker image (ghcr.io/adamjthompson/centerpoint-gas)
+# is separate: see centerpoint-gas-standalone.yml.
 
 on:
   push:
     branches:
       - main
     paths:
+      - 'centerpoint-gas/**'
       - 'litter-robot-proxy/**'
-  release:
-    types: [published]
+      - 'ohio-aes/**'
+      - 'ooma-call-logs/**'
+      - '!**.md'
+      - '!centerpoint-gas/Dockerfile.standalone'
+      - '!centerpoint-gas/standalone.sh'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
+    inputs:
+      app:
+        description: 'App to build'
+        type: choice
+        options:
+          - all
+          - centerpoint-gas
+          - litter-robot-proxy
+          - ohio-aes
+          - ooma-call-logs
+        default: all
+      force:
+        description: 'Rebuild and overwrite the image for the current version'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-app-images
+  cancel-in-progress: false
 
 jobs:
   build:
-    name: Build ${{ matrix.arch }}
-    runs-on: ubuntu-latest
+    name: ${{ matrix.app }} (${{ matrix.arch }})
+    # Only publish from the main repo, not from forks.
+    if: github.repository == 'adamjthompson/home-assistant-apps'
+    # Native runners for each architecture: installing Chromium under QEMU
+    # emulation is much slower.
+    runs-on: ${{ matrix.runner }}
     strategy:
+      fail-fast: false
       matrix:
+        app:
+          - centerpoint-gas
+          - litter-robot-proxy
+          - ohio-aes
+          - ooma-call-logs
         arch:
           - amd64
           - aarch64
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
     steps:
       - name: Checkout
+        if: inputs.app == '' || inputs.app == 'all' || inputs.app == matrix.app
         uses: actions/checkout@v7.0.1
 
+      - name: Read app settings
+        id: app
+        if: inputs.app == '' || inputs.app == 'all' || inputs.app == matrix.app
+        env:
+          APP: ${{ matrix.app }}
+          ARCH: ${{ matrix.arch }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          VERSION=$(grep '^version:' "$APP/config.yaml" | sed -E 's/^version: *"?([^"]*)"?.*/\1/')
+          NAME=$(grep '^name:' "$APP/config.yaml" | sed -E 's/^name: *"?([^"]*)"?.*/\1/')
+          BASE=$(grep -E "^ +${ARCH}:" "$APP/build.yaml" | sed -E 's/^ +[a-z0-9]+: *"?([^"]*)"?.*/\1/')
+          IMAGE_LINE=$(grep '^image:' "$APP/config.yaml" | sed -E 's/^image: *"?([^"]*)"?.*/\1/')
+          IMAGE="ghcr.io/${OWNER}/${APP}-${ARCH}"
+          for v in VERSION NAME BASE; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Could not read $v for $APP ($ARCH)"
+              exit 1
+            fi
+          done
+          # Catch a config.yaml whose image: doesn't match what's published here.
+          if [ "${IMAGE_LINE//\{arch\}/$ARCH}" != "$IMAGE" ]; then
+            echo "::error::$APP/config.yaml image: is '$IMAGE_LINE', expected 'ghcr.io/${OWNER}/${APP}-{arch}'"
+            exit 1
+          fi
+          {
+            echo "version=$VERSION"
+            echo "name=$NAME"
+            echo "base=$BASE"
+            echo "image=$IMAGE"
+          } >> "$GITHUB_OUTPUT"
+          echo "$APP $VERSION ($ARCH) from $BASE"
+
       - name: Log in to GitHub Container Registry
+        if: steps.app.outcome == 'success'
         uses: docker/login-action@v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4.4.0
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4.4.1
-
-      - name: Get version from config.yaml
-        id: version
+      - name: Skip versions that are already published
+        id: check
+        if: steps.app.outcome == 'success'
+        env:
+          IMAGE: ${{ steps.app.outputs.image }}:${{ steps.app.outputs.version }}
+          FORCE: ${{ inputs.force }}
         run: |
-          VERSION=$(grep '^version:' litter-robot-proxy/config.yaml | sed 's/version: *"//' | sed 's/"//')
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-
-      - name: Set platform
-        id: platform
-        run: |
-          if [ "${{ matrix.arch }}" = "amd64" ]; then
-            echo "platform=linux/amd64" >> $GITHUB_OUTPUT
-            echo "base=ghcr.io/home-assistant/amd64-base-python:3.11-alpine3.18" >> $GITHUB_OUTPUT
-          elif [ "${{ matrix.arch }}" = "aarch64" ]; then
-            echo "platform=linux/arm64" >> $GITHUB_OUTPUT
-            echo "base=ghcr.io/home-assistant/aarch64-base-python:3.11-alpine3.18" >> $GITHUB_OUTPUT
+          if [ "$FORCE" != "true" ] && docker manifest inspect "$IMAGE" > /dev/null 2>&1; then
+            echo "::notice::$IMAGE already exists. Change the version in config.yaml to publish a new image."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Set up Docker Buildx
+        if: steps.check.outputs.skip == 'false'
+        uses: docker/setup-buildx-action@v4.4.1
+
       - name: Build and push
+        if: steps.check.outputs.skip == 'false'
         uses: docker/build-push-action@v7.4.0
         with:
-          context: ./litter-robot-proxy
-          platforms: ${{ steps.platform.outputs.platform }}
+          context: ./${{ matrix.app }}
+          platforms: ${{ matrix.platform }}
           push: true
+          provenance: false
           build-args: |
-            BUILD_FROM=${{ steps.platform.outputs.base }}
+            BUILD_FROM=${{ steps.app.outputs.base }}
+            BUILD_VERSION=${{ steps.app.outputs.version }}
+            BUILD_ARCH=${{ matrix.arch }}
           tags: |
-            ghcr.io/${{ github.repository_owner }}/litter-robot-proxy-${{ matrix.arch }}:${{ steps.version.outputs.version }}
-            ghcr.io/${{ github.repository_owner }}/litter-robot-proxy-${{ matrix.arch }}:latest
+            ${{ steps.app.outputs.image }}:${{ steps.app.outputs.version }}
+            ${{ steps.app.outputs.image }}:latest
           labels: |
-            io.hass.version=${{ steps.version.outputs.version }}
+            io.hass.version=${{ steps.app.outputs.version }}
             io.hass.arch=${{ matrix.arch }}
-            io.hass.type=addon
-            io.hass.name=Litter Robot Proxy
+            io.hass.type=app
+            io.hass.name=${{ steps.app.outputs.name }}
+            io.hass.url=https://github.com/${{ github.repository }}/tree/main/${{ matrix.app }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.app.outputs.version }}
