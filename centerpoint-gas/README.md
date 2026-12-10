@@ -108,6 +108,15 @@ run_interval_hours: 24
 - No meter number or installation ID to configure -- the app lands on the
   account home page and clicks through to usage history the way a real user
   would, rather than needing those account-specific identifiers itself.
+- `centerpoint_username`/`centerpoint_password` can be an **Authorized
+  User** login instead of the account holder's own: create it from My
+  Account's **Authorized Users** page with view access to the gas account.
+  That keeps your everyday CenterPoint login out of Home Assistant, and any
+  2FA codes go to the Authorized User's email (for example a Gmail account
+  dedicated to this app). An Authorized User lands on a page with no account
+  selected, so the app opens the account summary itself and remembers it in
+  `/data/centerpoint_account_url.txt`. If the login can see more than one
+  account, it uses the first one listed.
 - `gmail_address`/`gmail_app_password` are optional -- only needed for
   automatic 2FA-code recovery, which hasn't been observed to trigger yet.
   Leave both blank until/unless you actually see a 2FA-related failure in

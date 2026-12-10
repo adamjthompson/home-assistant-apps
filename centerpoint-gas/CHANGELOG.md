@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.15
+
+- Fixed Authorized User logins failing with "Could not find the 'View Usage' link". After login, the app reloaded the site root, which for an Authorized User shows a welcome page with no account selected. The app now stays on the account summary that login lands on. When a later run starts on that welcome page, it opens the account summary saved from the last successful run (`/data/centerpoint_account_url.txt`), or picks the account from **Account(s)**.
+- "View Usage" now clicks the gas card's button specifically, so an account with both electric and gas service opens gas usage.
+
 ## 0.4.14
 
 - Home Assistant now downloads a prebuilt image instead of building the app (including Chromium) on your device, so installs and updates are much faster. No configuration changes.

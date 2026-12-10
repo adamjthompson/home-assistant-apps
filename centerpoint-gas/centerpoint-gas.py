@@ -40,7 +40,7 @@ import re
 import secrets
 import sys
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -155,14 +155,138 @@ async def _navigate_to_billing_history(page):
             log.error("All link texts found: %r", all_links)
             raise RuntimeError(f"Could not find the {step_text!r} link -- see debug output above")
 
+        if step_text == _USAGE_NAV_STEPS[0]:
+            # Confirmed from the account-summary DOM (Authorized User login):
+            # each service card's "View Usage" is a button inside
+            # <app-button id="accountCard_<service>ViewUsageLink_<account>">.
+            # An account with electric and gas would have one per card, so
+            # prefer the gas card's when it's there; plain text otherwise.
+            gas_button = page.locator('[id^="accountCard_gasViewUsageLink_"] button')
+            if await gas_button.count() > 0:
+                locator = gas_button
+
         log.info("Clicking %r", step_text)
         await locator.first.click()
         await page.wait_for_load_state("load")
+
+
+def _is_account_summary(url):
+    return "/account-summary/" in urlsplit(url).path
+
+
+def _load_account_url():
+    try:
+        with open(ACCOUNT_URL_PATH) as f:
+            url = f.read().strip()
+    except FileNotFoundError:
+        return None
+    return url if _is_account_summary(url) else None
+
+
+def _save_account_url(url):
+    if not url or not _is_account_summary(url):
+        return
+    try:
+        with open(ACCOUNT_URL_PATH, "w") as f:
+            f.write(url)
+    except OSError as e:
+        log.warning("Could not save the account-summary URL to %s: %s", ACCOUNT_URL_PATH, e)
+
+
+async def _open_account_summary(page):
+    """Make sure an account is selected, i.e. the page offers "View Usage".
+
+    Confirmed via a live run with an Authorized User login (a separate My
+    Account login the account holder grants access to): right after login
+    the site lands on /account-summary/<id> just like the account holder's
+    own login, but loading the site root again then stops on a bare
+    "Welcome, <name>" page (Account(s) / Profile / Authorized Users links,
+    no account selected), so "View Usage" never appears. The account
+    holder's own login routes from the root to the account summary by
+    itself, which is why this only matters for Authorized Users.
+
+    Order of attempts: already on an account summary -> "View Usage" shows
+    up on its own -> the account-summary URL saved from an earlier
+    successful run -> the Account(s) page's first account-summary link.
+    """
+    if _is_account_summary(page.url):
+        return
+    try:
+        await page.get_by_text(_USAGE_NAV_STEPS[0], exact=False).first.wait_for(
+            state="visible", timeout=20_000,
+        )
+        return
+    except Exception:
+        pass
+
+    saved_url = _load_account_url()
+    if saved_url:
+        log.info(
+            "No account selected on the landing page (typical for an "
+            "Authorized User login) -- opening the account summary saved "
+            "from an earlier run"
+        )
+        await _goto_checked(page, saved_url, wait_until="load")
+        try:
+            await page.get_by_text(_USAGE_NAV_STEPS[0], exact=False).first.wait_for(
+                state="visible", timeout=20_000,
+            )
+            return
+        except Exception:
+            # Not confirmed that the SPA renders an account summary from a
+            # direct load of its URL; fall back to picking the account.
+            log.warning(
+                "The saved account summary didn't show %r -- picking the "
+                "account from Account(s) instead", _USAGE_NAV_STEPS[0],
+            )
+            try:
+                os.remove(ACCOUNT_URL_PATH)
+            except OSError:
+                pass
+
+    accounts_link = page.get_by_role("link", name="Account(s)")
+    if await accounts_link.count() == 0:
+        return  # let _navigate_to_billing_history log the page for diagnosis
+    log.info(
+        "No account selected on the landing page (typical for an Authorized "
+        "User login) -- opening Account(s) to pick the account"
+    )
+    await accounts_link.first.click()
+    await page.wait_for_load_state("load")
+    summary_link = page.locator('a[href*="/account-summary/"]')
+    try:
+        await summary_link.first.wait_for(state="visible", timeout=20_000)
+    except Exception:
+        links = await page.evaluate(
+            "() => Array.from(document.querySelectorAll('a')).map("
+            "a => [a.innerText.trim(), a.getAttribute('href')]).filter(l => l[0] || l[1])"
+        )
+        log.error("Could not find an account-summary link on the Account(s) page.")
+        log.error("Page URL: %s", page.url)
+        log.error("Page body text: %r", await _safe_body_text(page))
+        log.error("All links found [text, href]: %r", links)
+        raise RuntimeError(
+            "Could not find an account to open on the Account(s) page -- see "
+            "debug output above"
+        )
+    count = await summary_link.count()
+    if count > 1:
+        log.warning(
+            "Found %d account-summary links on the Account(s) page -- using "
+            "the first one", count,
+        )
+    await summary_link.first.click()
+    await page.wait_for_load_state("load")
+
 
 # `/data` is this add-on's own private persistent volume (unlike `/share`,
 # provisioned automatically with no `map:` entry needed) -- appropriate here
 # since this file holds live session credentials, not just app data.
 SESSION_STATE_PATH = "/data/centerpoint_state.json"
+# The account-summary URL from the last successful run. An Authorized User
+# login lands on a page with no account selected, so later runs go straight
+# here instead (see _open_account_summary).
+ACCOUNT_URL_PATH = "/data/centerpoint_account_url.txt"
 
 # `homeassistant_api: true` in config.yaml makes Supervisor inject this token
 # and proxy these two hosts to HA Core -- no manual long-lived token needed.
@@ -886,6 +1010,15 @@ async def _scrape_gas_usage_once():
             lambda frame: frame == page.main_frame
             and log.info("Navigated: %s", frame.url[:600]),
         )
+        # Remember the account summary this run reaches, so the next run can
+        # go straight back to it (see _open_account_summary).
+        seen = {}
+        page.on(
+            "framenavigated",
+            lambda frame: frame == page.main_frame
+            and _is_account_summary(frame.url)
+            and seen.update(account_url=frame.url),
+        )
 
         try:
             log.info("Navigating to account home")
@@ -899,13 +1032,19 @@ async def _scrape_gas_usage_once():
                     log.info("Not auto-redirected to login -- navigating there directly")
                     await _goto_checked(page, _build_login_url(), wait_until="load")
                 await _login_with_2fa(page)
-                await _goto_checked(page, _B2C_REDIRECT_URI, wait_until="load")
+                # Login normally ends on the account summary already.
+                # Reloading the root from there loses the selected account
+                # for an Authorized User login, so only do it when needed.
+                if not _is_account_summary(page.url):
+                    await _goto_checked(page, _B2C_REDIRECT_URI, wait_until="load")
 
+            await _open_account_summary(page)
             await _navigate_to_billing_history(page)
             raw_rows = await scrape_billing_history(page)
             # Re-save after every successful run (login or reused session)
             # so the trust window keeps extending.
             await context.storage_state(path=SESSION_STATE_PATH)
+            _save_account_url(seen.get("account_url"))
             return raw_rows
         except Exception:
             log.exception("Automation failed")
