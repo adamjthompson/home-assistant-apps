@@ -108,6 +108,7 @@ gmail_app_password: ""
 delete_2fa_email: false
 cycles_back: 3
 run_interval_hours: 24
+cost_include_basic_charge: true
 ```
 
 - No meter number or installation ID to configure -- the app lands on the
@@ -142,6 +143,9 @@ run_interval_hours: 24
   each run (as daily-spread entries, not one entry per cycle -- see below).
   The billing-history table shows at most 24 rows and doesn't paginate, so
   anything higher just imports everything available.
+- `cost_include_basic_charge` controls whether the **CenterPoint Gas
+  Cost** statistic includes the fixed monthly basic charge (see "Cost
+  tracking" below). On by default, so cost matches your bill.
 - `run_interval_hours` defaults much higher than a typical usage add-on --
   a new row only ever appears once per meter-read cycle (roughly every
   28-33 days), so frequent runs just risk unnecessary logins for no new data.
@@ -212,6 +216,7 @@ docker run -d --name centerpoint-gas --restart unless-stopped \
 | `DELETE_2FA_EMAIL` | no | `false` | Literal `true` to enable |
 | `CYCLES_BACK` | no | `3` | 1-24 |
 | `RUN_INTERVAL_HOURS` | no | `24` | 1-168; the container runs once at start, then on this interval |
+| `COST_INCLUDE_BASIC_CHARGE` | no | `true` | `false` leaves the monthly basic charge out of the cost statistic |
 
 Notes:
 
@@ -279,6 +284,32 @@ works" above). To use it:
 1. Go to **Settings → Dashboards → Energy**
 2. Under "Gas consumption", add a source and select
    **CenterPoint Gas Usage (CCF)** (`centerpoint_gas:cycle_usage_ccf`)
+3. Optionally, for cost: set **Cost tracking** to **Use an entity tracking
+   the total costs** and select **CenterPoint Gas Cost**
+   (`centerpoint_gas:billed_cost`)
+
+### Cost tracking
+
+Each run also imports **CenterPoint Gas Cost** (`centerpoint_gas:billed_cost`,
+in USD) from the billing table's **Charges** column: what CenterPoint
+actually billed for each cycle, spread across the cycle's days the same way
+usage is. Because it's the real bill, rate changes (CenterPoint's gas cost
+changes month to month), taxes and fees are all included, with no price to
+configure. Monthly cost bars follow the same calendar-month split as usage,
+so they won't match individual bills, but totals over the same dates do.
+
+- **"Use a static price" and "Use an entity with current price" don't work
+  with this app.** Home Assistant only offers those for entities, and this
+  app imports statistics; a cost statistic is the only cost option the
+  Energy Dashboard accepts for them.
+- Charges include the fixed monthly **Basic Charges**. Set
+  `cost_include_basic_charge` (`COST_INCLUDE_BASIC_CHARGE` for Docker) to
+  off/`false` to track only the usage-based part of each bill.
+- The Energy Dashboard only lists cost statistics in Home Assistant's own
+  currency. If yours isn't USD (**Settings → System → General**), the log
+  warns and the cost statistic won't be selectable.
+- Cost history covers the same `cycles_back` window as usage. Raise it for
+  one run to import older bills.
 
 Each run continues the running total Home Assistant already has for this
 statistic (starting from 0 on the very first import), computed from the

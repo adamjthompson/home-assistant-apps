@@ -1,6 +1,6 @@
 name: "CenterPoint Energy Gas Usage"
 description: "Downloads your natural gas usage and into Home Assistant"
-version: "0.4.16"
+version: "0.5.0"
 slug: "centerpoint_gas"
 # Prebuilt by .github/workflows/build.yml for each version. Push the
 # version change and let that workflow finish before updating in HA.
@@ -20,6 +20,7 @@ options:
   delete_2fa_email: false
   cycles_back: 3
   run_interval_hours: 24
+  cost_include_basic_charge: true
 schema:
   centerpoint_username: str
   centerpoint_password: password
@@ -28,4 +29,5 @@ schema:
   delete_2fa_email: bool
   cycles_back: int(1,24)
   run_interval_hours: int(1,168)
+  cost_include_basic_charge: bool
 logger: true

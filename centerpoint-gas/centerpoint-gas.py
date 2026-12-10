@@ -32,6 +32,7 @@ run's real login.
 """
 
 import asyncio
+import contextlib
 import email as email_module
 import imaplib
 import logging
@@ -64,6 +65,11 @@ GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "")
 # renders a bool config option as the literal string "true"/"false".
 DELETE_2FA_EMAIL = os.environ.get("DELETE_2FA_EMAIL", "false").strip().lower() == "true"
 CYCLES_BACK = int(os.environ.get("CYCLES_BACK", 3))
+# Whether the cost statistic includes the fixed monthly "Basic Charges"
+# (on by default, so the Energy Dashboard's cost matches the bill).
+COST_INCLUDE_BASIC_CHARGE = (
+    os.environ.get("COST_INCLUDE_BASIC_CHARGE", "true").strip().lower() != "false"
+)
 
 CHROMIUM_PATH = os.environ.get("CHROMIUM_PATH", "/usr/bin/chromium-browser")
 
@@ -301,6 +307,14 @@ SUPERVISOR_WS_URL = "ws://supervisor/core/websocket"
 # equivalent kWh, which would look badly wrong on a chart). Migrating means
 # removing the old kWh source from the Energy Dashboard and adding this one.
 STATISTIC_ID = "centerpoint_gas:cycle_usage_ccf"
+# Billed cost, from the billing table's Charges column (see
+# compute_cost_entries). Not `centerpoint_gas:cycle_cost`: a community fork
+# used that ID for a fixed-price estimate in "$", and this shouldn't mix
+# with that history on an install that ran the fork.
+COST_STATISTIC_ID = "centerpoint_gas:billed_cost"
+# CenterPoint bills in US dollars. HA's Energy Dashboard only offers a cost
+# statistic whose unit is HA's own configured currency code.
+COST_CURRENCY = "USD"
 
 # HA's Energy Dashboard gas-source unit picker accepts volume units
 # (CCF/ft³/L/MCF/m³) and energy units (cal/Gcal/GJ/GWh/J/kcal/kJ/kWh/Mcal/MJ/
@@ -1060,7 +1074,27 @@ async def _scrape_gas_usage_once():
 _ROW_DATE_FORMAT = "%b %d, %Y"
 
 
+def _parse_money(text):
+    """'$1,234.56' -> 1234.56; '($5.00)' or '-$5.00' -> -5.0; None if the
+    cell is missing or isn't a dollar amount."""
+    if text is None:
+        return None
+    cleaned = text.strip()
+    negative = cleaned.startswith("(") or cleaned.startswith("-")
+    cleaned = cleaned.strip("()-").replace("$", "").replace(",", "").strip()
+    try:
+        value = float(cleaned)
+    except ValueError:
+        return None
+    return -value if negative else value
+
+
 def parse_billing_rows(raw_rows):
+    # Columns, confirmed against live billing-history tables: Reading Date,
+    # Meter Reading, CCF, Charges, Basic Charges. Charges is the cycle's
+    # whole gas bill, Basic Charges included (a 4 CCF cycle billed $30.35
+    # against a $19.50 basic charge). Some accounts may not show the Basic
+    # Charges column at all.
     entries = []
     for row in raw_rows:
         if len(row) < 3:
@@ -1075,6 +1109,8 @@ def parse_billing_rows(raw_rows):
             "date": reading_date,
             "meter_reading": float(meter_reading_str.replace(",", "")),
             "ccf": float(ccf_str.replace(",", "")),
+            "charges": _parse_money(row[3]) if len(row) > 3 else None,
+            "basic_charges": _parse_money(row[4]) if len(row) > 4 else None,
         })
     return entries
 
@@ -1148,16 +1184,79 @@ def compute_statistics_entries(billing_rows, tz):
     return entries
 
 
-async def get_ha_time_zone():
+def compute_cost_entries(windowed_rows, tz, has_anchor_row):
+    """Billed cost per day, aligned day for day with compute_statistics_entries.
+
+    Each cycle's Charges (optionally minus Basic Charges) is spread evenly
+    across the days between meter reads, the same way usage is, so daily,
+    monthly and total cost line up with usage in the Energy Dashboard. This
+    is the real billed amount, so rate changes, the monthly basic charge,
+    taxes and fees are all included without any configured price -- a
+    community fork's fixed `cost_per_ccf` approach can't capture those (one
+    reporter's bills ranged from about $1.10 to $2.70 per CCF).
+
+    `sum` starts at 0 just before the first returned entry; import_statistic
+    shifts it onto the statistic's existing running total. Returns None if a
+    needed Charges value is missing, rather than importing a partial cost.
+    """
+    rows = sorted(windowed_rows, key=lambda r: r["date"])
+
+    def cycle_cost(row):
+        if row["charges"] is None:
+            return None
+        if COST_INCLUDE_BASIC_CHARGE:
+            return row["charges"]
+        if row["basic_charges"] is None:
+            log.warning(
+                "No Basic Charges value for the %s row -- its cost includes "
+                "the basic charge even though cost_include_basic_charge is "
+                "off", row["date"],
+            )
+            return row["charges"]
+        return row["charges"] - row["basic_charges"]
+
+    entries = []
+    running = 0.0
+    for i, row in enumerate(rows):
+        if i == 0 and has_anchor_row:
+            continue  # only anchors the next cycle's start date
+        cost = cycle_cost(row)
+        if cost is None:
+            log.warning(
+                "No Charges value for the %s row -- skipping the cost "
+                "statistic this run", row["date"],
+            )
+            return None
+        if i == 0:
+            # Same single-day treatment as the usage entry for this row.
+            running += cost
+            start = datetime.combine(row["date"], datetime.min.time()).replace(tzinfo=tz)
+            entries.append({"start": start.isoformat(), "state": round(cost, 4), "sum": round(running, 4)})
+            continue
+
+        prev_date = rows[i - 1]["date"]
+        cycle_days = (row["date"] - prev_date).days
+        if cycle_days <= 0:
+            continue  # compute_statistics_entries skips (and logs) it too
+        daily = cost / cycle_days
+        for day_offset in range(1, cycle_days + 1):
+            day = prev_date + timedelta(days=day_offset)
+            start = datetime.combine(day, datetime.min.time()).replace(tzinfo=tz)
+            day_sum = running + (cost if day_offset == cycle_days else daily * day_offset)
+            entries.append({"start": start.isoformat(), "state": round(daily, 4), "sum": round(day_sum, 4)})
+        running += cost
+    return entries
+
+
+async def get_ha_config():
     headers = {"Authorization": f"Bearer {SUPERVISOR_TOKEN}"}
     async with aiohttp.ClientSession() as session:
         async with session.get(f"{SUPERVISOR_API_BASE}/config", headers=headers) as resp:
             resp.raise_for_status()
-            data = await resp.json()
-    return ZoneInfo(data["time_zone"])
+            return await resp.json()
 
 
-# How far back to look for this statistic's existing running total before an
+# How far back to look for a statistic's existing running total before an
 # import. The billing table holds at most 24 rows (~2 years), so a window
 # this long always reaches whatever an earlier run imported.
 _PRIOR_SUM_LOOKBACK_DAYS = 800
@@ -1170,96 +1269,28 @@ def _stat_start_to_datetime(value):
     return datetime.fromisoformat(value)
 
 
-async def _ha_ws_call(ws, msg_id, payload):
-    await ws.send_json({"id": msg_id, **payload})
-    while True:
-        result = await ws.receive_json()
-        if result.get("id") == msg_id and result.get("type") == "result":
-            break
-    if not result.get("success"):
-        raise RuntimeError(f"{payload.get('type')} failed: {result}")
-    return result.get("result")
+class _HAWebSocket:
+    """An authenticated HA WebSocket connection with incrementing message ids."""
+
+    def __init__(self, ws):
+        self._ws = ws
+        self._next_id = 1
+
+    async def call(self, payload):
+        msg_id = self._next_id
+        self._next_id += 1
+        await self._ws.send_json({"id": msg_id, **payload})
+        while True:
+            result = await self._ws.receive_json()
+            if result.get("id") == msg_id and result.get("type") == "result":
+                break
+        if not result.get("success"):
+            raise RuntimeError(f"{payload.get('type')} failed: {result}")
+        return result.get("result")
 
 
-async def _last_sum_before(ws, before):
-    """The (start, sum) of this statistic's last entry starting before
-    `before`, or None if there isn't one."""
-    result = await _ha_ws_call(ws, 1, {
-        "type": "recorder/statistics_during_period",
-        "start_time": (before - timedelta(days=_PRIOR_SUM_LOOKBACK_DAYS)).isoformat(),
-        "end_time": before.isoformat(),
-        "statistic_ids": [STATISTIC_ID],
-        "period": "hour",
-        "types": ["sum"],
-    })
-    rows = [r for r in (result or {}).get(STATISTIC_ID, []) if r.get("sum") is not None]
-    if not rows:
-        return None
-    last = max(rows, key=lambda r: _stat_start_to_datetime(r["start"]))
-    return _stat_start_to_datetime(last["start"]), float(last["sum"])
-
-
-def _rebase_sums(entries, baseline_reading, prior, tz):
-    """Shift each entry's `sum` from the absolute meter reading onto the
-    statistic's own running total.
-
-    Confirmed via a user report (GitHub issue #4): the Energy Dashboard
-    counts a statistic's *first* `sum` in full as consumption. Earlier
-    versions imported the absolute meter reading as `sum`, so the first
-    imported day showed the meter's entire lifetime reading (~1,340 CCF on
-    that account) as one day's usage, and the dashboard total was just the
-    latest meter reading.
-
-    `baseline_reading` is the meter reading just before the first entry.
-    With no earlier statistics (`prior` is None) the running total starts
-    at 0 there. Otherwise it continues from the existing total, so entries
-    an earlier run imported keep the same values when re-imported -- and an
-    install whose history starts inside this import window (like the one in
-    the report) gets rebased from 0 on its next run, which fixes it.
-    """
-    first_start = datetime.fromisoformat(entries[0]["start"])
-    if prior is None:
-        offset = -baseline_reading
-        log.info(
-            "No earlier %s statistics in Home Assistant -- starting the "
-            "running total at 0 on %s", STATISTIC_ID, first_start.date(),
-        )
-    else:
-        prior_start, prior_sum = prior
-        offset = prior_sum - baseline_reading
-        expected_day = (first_start - timedelta(days=1)).date()
-        prior_day = prior_start.astimezone(tz).date()
-        if prior_day != expected_day:
-            # The previous entry isn't the day right before this window, so
-            # the usage between the two isn't in any imported entry.
-            log.warning(
-                "The last existing %s entry is from %s, not %s -- usage in "
-                "between won't show in Home Assistant. Raise cycles_back for "
-                "one run so the import covers that gap.",
-                STATISTIC_ID, prior_day, expected_day,
-            )
-    for entry in entries:
-        entry["sum"] = round(entry["sum"] + offset, 3)
-
-
-async def import_cycle_statistics(entries, baseline_reading, tz):
-    if not entries:
-        return
-
-    command = {
-        "type": "recorder/import_statistics",
-        "metadata": {
-            "has_sum": True,
-            "name": "CenterPoint Gas Usage (CCF)",
-            "source": "centerpoint_gas",
-            "statistic_id": STATISTIC_ID,
-            "unit_of_measurement": "CCF",
-            "mean_type": 0,
-            "unit_class": "volume",
-        },
-        "stats": entries,
-    }
-
+@contextlib.asynccontextmanager
+async def _ha_websocket():
     headers = {"Authorization": f"Bearer {SUPERVISOR_TOKEN}"}
     async with aiohttp.ClientSession() as session:
         async with session.ws_connect(SUPERVISOR_WS_URL, headers=headers) as ws:
@@ -1271,12 +1302,99 @@ async def import_cycle_statistics(entries, baseline_reading, tz):
             auth_result = await ws.receive_json()
             if auth_result.get("type") != "auth_ok":
                 raise RuntimeError(f"HA WebSocket auth failed: {auth_result}")
+            yield _HAWebSocket(ws)
 
-            first_start = datetime.fromisoformat(entries[0]["start"])
-            prior = await _last_sum_before(ws, first_start)
-            _rebase_sums(entries, baseline_reading, prior, tz)
 
-            await _ha_ws_call(ws, 2, command)
+async def _last_sum_before(ha, statistic_id, before):
+    """The (start, sum) of the statistic's last entry starting before
+    `before`, or None if there isn't one."""
+    result = await ha.call({
+        "type": "recorder/statistics_during_period",
+        "start_time": (before - timedelta(days=_PRIOR_SUM_LOOKBACK_DAYS)).isoformat(),
+        "end_time": before.isoformat(),
+        "statistic_ids": [statistic_id],
+        "period": "hour",
+        "types": ["sum"],
+    })
+    rows = [r for r in (result or {}).get(statistic_id, []) if r.get("sum") is not None]
+    if not rows:
+        return None
+    last = max(rows, key=lambda r: _stat_start_to_datetime(r["start"]))
+    return _stat_start_to_datetime(last["start"]), float(last["sum"])
+
+
+def _rebase_sums(entries, statistic_id, baseline, prior, tz, decimals):
+    """Shift each entry's `sum` onto the statistic's own running total.
+
+    Confirmed via a user report (GitHub issue #4): the Energy Dashboard
+    counts a statistic's *first* `sum` in full as consumption. Earlier
+    versions imported the absolute meter reading as `sum`, so the first
+    imported day showed the meter's entire lifetime reading (~1,340 CCF on
+    that account) as one day's usage, and the dashboard total was just the
+    latest meter reading.
+
+    `baseline` is the value the entries' sums are measured from (for usage,
+    the meter reading just before the first entry; for cost, 0). With no
+    earlier statistics (`prior` is None) the running total starts at 0
+    there. Otherwise it continues from the existing total, so entries an
+    earlier run imported keep the same values when re-imported -- and an
+    install whose history starts inside this import window (like the one in
+    the report) gets rebased from 0 on its next run, which fixes it.
+    """
+    first_start = datetime.fromisoformat(entries[0]["start"])
+    if prior is None:
+        offset = -baseline
+        log.info(
+            "No earlier %s statistics in Home Assistant -- starting the "
+            "running total at 0 on %s", statistic_id, first_start.date(),
+        )
+    else:
+        prior_start, prior_sum = prior
+        offset = prior_sum - baseline
+        expected_day = (first_start - timedelta(days=1)).date()
+        prior_day = prior_start.astimezone(tz).date()
+        if prior_day != expected_day:
+            # The previous entry isn't the day right before this window, so
+            # whatever happened between the two isn't in any imported entry.
+            log.warning(
+                "The last existing %s entry is from %s, not %s -- the days "
+                "in between won't show in Home Assistant. Raise cycles_back "
+                "for one run so the import covers that gap.",
+                statistic_id, prior_day, expected_day,
+            )
+    for entry in entries:
+        entry["sum"] = round(entry["sum"] + offset, decimals)
+
+
+async def import_statistic(ha, metadata, entries, baseline, tz, decimals):
+    if not entries:
+        return
+    first_start = datetime.fromisoformat(entries[0]["start"])
+    prior = await _last_sum_before(ha, metadata["statistic_id"], first_start)
+    _rebase_sums(entries, metadata["statistic_id"], baseline, prior, tz, decimals)
+    await ha.call({
+        "type": "recorder/import_statistics",
+        "metadata": {"has_sum": True, "source": "centerpoint_gas", "mean_type": 0, **metadata},
+        "stats": entries,
+    })
+    log.info(
+        "Imported %d %s entries (%s .. %s)",
+        len(entries), metadata["statistic_id"], entries[0]["start"], entries[-1]["start"],
+    )
+
+
+USAGE_METADATA = {
+    "statistic_id": STATISTIC_ID,
+    "name": "CenterPoint Gas Usage (CCF)",
+    "unit_of_measurement": "CCF",
+    "unit_class": "volume",
+}
+COST_METADATA = {
+    "statistic_id": COST_STATISTIC_ID,
+    "name": "CenterPoint Gas Cost",
+    "unit_of_measurement": COST_CURRENCY,
+    "unit_class": None,
+}
 
 
 # ─── Entry point ───────────────────────────────────────────────────────────────
@@ -1300,7 +1418,8 @@ async def main():
     try:
         if not SUPERVISOR_TOKEN:
             raise RuntimeError("SUPERVISOR_TOKEN not set -- is 'homeassistant_api: true' configured?")
-        tz = await get_ha_time_zone()
+        ha_config = await get_ha_config()
+        tz = ZoneInfo(ha_config["time_zone"])
         entries = compute_statistics_entries(windowed_rows, tz)
         if has_anchor_row:
             # Drop the leading anchor row's own single-day entry -- it only
@@ -1312,11 +1431,27 @@ async def main():
             # The oldest row is submitted as a single-day entry carrying its
             # whole cycle's usage, so the meter stood that much lower before.
             baseline_reading = windowed_rows[0]["meter_reading"] - windowed_rows[0]["ccf"]
-        await import_cycle_statistics(entries, baseline_reading, tz)
-        log.info(
-            "Imported %d billing-cycle statistics entries (%s .. %s)",
-            len(entries), entries[0]["start"], entries[-1]["start"],
-        )
+        cost_entries = compute_cost_entries(windowed_rows, tz, has_anchor_row)
+
+        async with _ha_websocket() as ha:
+            await import_statistic(ha, USAGE_METADATA, entries, baseline_reading, tz, 3)
+            if cost_entries:
+                # A cost problem must never cost the usage import, which has
+                # already succeeded at this point.
+                try:
+                    await import_statistic(ha, COST_METADATA, cost_entries, 0.0, tz, 4)
+                except Exception:
+                    log.exception("Cost statistic import failed -- will retry next run")
+                ha_currency = ha_config.get("currency")
+                if ha_currency and ha_currency != COST_CURRENCY:
+                    log.warning(
+                        "Home Assistant's currency is %s, but CenterPoint bills "
+                        "in %s -- the Energy Dashboard only offers cost "
+                        "statistics in its own currency, so %s won't be "
+                        "selectable until Settings -> System -> General -> "
+                        "Currency is %s.",
+                        ha_currency, COST_CURRENCY, COST_STATISTIC_ID, COST_CURRENCY,
+                    )
     except Exception:
         log.exception("Statistics import failed -- will retry next run")
 

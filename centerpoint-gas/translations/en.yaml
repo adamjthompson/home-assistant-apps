@@ -20,3 +20,6 @@ configuration:
   run_interval_hours:
     name: Run Interval (hours)
     description: "How often to check for a new billing-history row. A new reading only ever appears once per meter-read cycle (roughly every 28-33 days), so there's no benefit running this frequently -- frequent runs just risk unnecessary logins."
+  cost_include_basic_charge:
+    name: Include Basic Charge in Cost
+    description: "Whether the CenterPoint Gas Cost statistic includes the fixed monthly basic charge. On (the default), cost matches your bill. Off, cost covers only the usage-based part of each bill (Charges minus Basic Charges)."

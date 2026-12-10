@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0
+
+- New **CenterPoint Gas Cost** statistic (`centerpoint_gas:billed_cost`, USD) for Energy Dashboard cost tracking (GitHub issue #5). It's built from the billing table's Charges column, the real billed amount for each cycle, spread across the cycle's days the same way usage is, so rate changes, taxes and fees are included without configuring a price. Select it with **Cost tracking → Use an entity tracking the total costs**. Home Assistant doesn't offer static or entity prices for imported statistics.
+- New `cost_include_basic_charge` option (default on; `COST_INCLUDE_BASIC_CHARGE` for Docker). Turn it off to leave the fixed monthly basic charge out of the cost statistic.
+- Unlike a community fork's fixed `cost_per_ccf` estimate, this uses a separate statistic ID and continues its own running total from 0 (the 0.4.16 fix), so it doesn't show a huge first bar.
+
 ## 0.4.16
 
 - Fixed a huge first bar in the Energy Dashboard (GitHub issue #4). The statistic's running total was the absolute meter reading, and Home Assistant counts a statistic's first value in full, so the first imported day showed the meter's entire reading (e.g. 1,346 CCF) as usage and the dashboard total equalled the latest meter reading. Each run now continues from the total Home Assistant already has (starting at 0 on a first import). Installs whose first import is inside the current `cycles_back` window are fixed by the next run; older installs keep their existing values, see the README for a one-time fix.
