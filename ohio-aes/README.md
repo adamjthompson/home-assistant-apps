@@ -54,8 +54,9 @@ run_interval_hours: 12
 
 `days_back` controls how many days of usage history are requested on each
 run (a few days of overlap covers AES's data-finalization lag, and lets the
-app re-send and correct recently-finalized hours). `run_interval_hours`
-controls how often it logs in and re-checks.
+app re-send and correct recently-finalized hours). Raising it for one run
+also backfills older history. `run_interval_hours` controls how often it
+logs in and re-checks.
 
 ## Home Assistant statistics
 
@@ -65,6 +66,36 @@ Each run imports hourly kWh totals into the external statistic
 1. Go to **Settings → Dashboards → Energy**
 2. Under "Electricity grid", add a consumption source and select
    **AES Ohio Hourly Usage** (`ohio_aes:hourly_usage`)
+3. Optionally, for cost: set **Cost tracking** to **Use an entity tracking
+   the total costs** and select **AES Ohio Cost** (`ohio_aes:hourly_cost`)
+
+### Cost tracking
+
+Each run also downloads your bill totals ("Download my data" → "Export all
+bill totals") and imports **AES Ohio Cost** (`ohio_aes:hourly_cost`, in USD)
+with no setup:
+
+- Each hour's cost is its kWh times the average price of the bill that
+  covers it (the bill's total cost divided by its kWh), so rate changes,
+  the fixed customer charge, riders, taxes and credits are all included,
+  and each billing period adds up to roughly its bill (interval data and
+  billed kWh can differ slightly).
+- Hours since your latest bill use that bill's average price as an
+  estimate. Each run recalculates from the latest bill's start date, so
+  they're corrected once the next bill appears.
+- The first run computes cost for all the usage already in Home Assistant
+  that your bills cover (up to about two years of bills). If your usage
+  history has a huge bar (see below), fix that first, or the cost history
+  will have a matching one; you can fix the cost statistic the same way.
+- **"Use a static price" and "Use an entity with current price" don't work
+  with this app.** Home Assistant only offers those for entities, and this
+  app imports statistics; a cost statistic is the only cost option the
+  Energy Dashboard accepts for them.
+- The Energy Dashboard only lists cost statistics in Home Assistant's own
+  currency. If yours isn't USD (**Settings → System → General**), the log
+  warns and the cost statistic won't be selectable.
+- If the bill-totals export fails, the log says so and that run imports
+  usage only.
 
 You can also inspect it directly under **Developer Tools → Statistics**.
 There's no separate daily statistic. Home Assistant aggregates the hourly
@@ -90,13 +121,30 @@ between. Gaps longer than 6 hours are left alone rather than estimated,
 since something that long is more likely a genuine outage than the usual
 daily placeholder.
 
-Behind the scenes, the app keeps a small ledger at
-`/share/ohio_aes_state.json` tracking the cumulative running total the
+Behind the scenes, each run continues the cumulative running total the
 Energy Dashboard needs (statistics `sum` values must always increase, so HA
-can compute period consumption as the delta between them). Re-running the
-app, including re-sending the overlapping `days_back` window, is always safe. HA overwrites existing hours rather than double-counting them, and a
-revised hour's cumulative total correctly carries forward through every later
-hour in that run's batch.
+can compute period consumption as the delta between them) from the total
+Home Assistant already has for the hour before the run's window, starting
+at 0 on a first import. Re-running the app, including re-sending the
+overlapping `days_back` window, is always safe. HA overwrites existing
+hours rather than double-counting them, and a revised hour's cumulative
+total correctly carries forward through every later hour in that run's
+batch. If the app was stopped longer than `days_back`, the log warns about
+the gap; raise `days_back` for one run to fill it.
+
+Versions before 0.3.0 kept that running total in
+`/share/ohio_aes_state.json` instead. It's no longer used and can be
+deleted.
+
+**A huge bar in your Energy Dashboard history?** The first build of
+version 0.2.0 (July 15, 2026, fixed the same day) continued each run's
+total from the previous run's end while re-sending the overlapping hours,
+which left one large jump, about the size of the first run's usage, in the
+history of installs that ran it.
+Any later reset of the old ledger file could do the same. Those hours are
+older than any `days_back` window, so fix them once in **Developer Tools →
+Statistics**: find `ohio_aes:hourly_usage`, use its adjust-sum button on
+the hour with the jump, and change that hour's value to its real usage.
 
 ## Notes
 

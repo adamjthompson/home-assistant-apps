@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- New **AES Ohio Cost** statistic (`ohio_aes:hourly_cost`, USD) for Energy Dashboard cost tracking, from your actual bills. Each run also downloads "Export all bill totals" and prices each hour's usage at the average price of the bill covering it (bill total ÷ bill kWh), so rate changes, fixed charges, taxes and credits are included. Hours since the latest bill use its price until the next bill arrives, then they're recalculated. The first run computes cost for all usage already in Home Assistant that the bills cover. Select it with **Cost tracking → Use an entity tracking the total costs**; Home Assistant doesn't offer static or entity prices for imported statistics. If the bill export fails, that run imports usage only.
+- The running total now continues from the statistic Home Assistant already has, instead of the `/share/ohio_aes_state.json` ledger, which is no longer used (the app no longer maps `/share`). A lost or reset ledger restarted the total at 0 under existing history, causing a huge jump. Raising `days_back` now backfills older hours instead of skipping them, and a gap since the last import is logged as a warning.
+- Logs the usage export's column names on each run.
+- README: how to fix a huge bar left in existing history by the first 0.2.0 build's running-total bug.
+
 ## 0.2.7
 
 - Home Assistant now downloads a prebuilt image instead of building the app (including Chromium) on your device, so installs and updates are much faster. No configuration changes.

@@ -14,14 +14,14 @@ Oracle Identity Cloud Service SAML/OAuth -> Opower), so a real browser
 """
 
 import asyncio
+import contextlib
 import csv
-import json
 import logging
 import os
 import re
 import sys
 import zipfile
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -38,6 +38,8 @@ DAYS_BACK = int(os.environ.get("DAYS_BACK", 3))
 
 CHROMIUM_PATH = os.environ.get("CHROMIUM_PATH", "/usr/bin/chromium-browser")
 DOWNLOAD_PATH = "/tmp/ohio_aes_export.zip"
+# Zip or plain CSV, whichever Opower sends (parse_bill_totals handles both).
+BILLS_PATH = "/tmp/ohio_aes_bills"
 
 LOGIN_URL = "https://myprofile.aes-ohio.com/Profile/Login.aspx"
 
@@ -50,8 +52,10 @@ SUPERVISOR_WS_URL = "ws://supervisor/core/websocket"
 # "external" statistic (colon-separated, not a real entity/integration domain)
 # -- this is what gets added as an Energy Dashboard grid-consumption source.
 STATISTIC_ID = "ohio_aes:hourly_usage"
-STATE_PATH = "/share/ohio_aes_state.json"
-STATS_RETENTION_DAYS = DAYS_BACK + 2
+COST_STATISTIC_ID = "ohio_aes:hourly_cost"
+# HA's Energy Dashboard only offers a cost statistic whose unit is HA's own
+# configured currency code; AES Ohio bills in US dollars.
+COST_CURRENCY = "USD"
 
 
 # ─── Browser automation ───────────────────────────────────────────────────────
@@ -117,13 +121,47 @@ async def download_usage_export():
             download = await download_info.value
             await download.save_as(DOWNLOAD_PATH)
 
+            bills_path = await _download_bill_totals(page)
+
         except Exception:
             log.exception("Automation failed")
             raise
         finally:
             await browser.close()
 
-    return DOWNLOAD_PATH
+    return DOWNLOAD_PATH, bills_path
+
+
+async def _download_bill_totals(page):
+    """Export every bill's period, kWh and total cost, for the cost statistic.
+
+    Confirmed by hand on the live site: "Download my data" -> "Export all
+    bill totals" -> CSV gives TYPE / START DATE / END DATE / USAGE (kWh) /
+    COST / NOTES, one row per bill. Not yet confirmed from this automation,
+    so it's best effort: a failure here is logged and only skips the cost
+    statistic for this run -- the usage export above has already succeeded.
+    """
+    try:
+        log.info("Exporting bill totals")
+        bill_option = page.get_by_text("Export all bill totals", exact=False).first
+        # The dialog may have closed after the usage export, or still be open.
+        if not await bill_option.is_visible():
+            await page.get_by_text("Download my data", exact=False).click()
+        await bill_option.click()
+        csv_option = page.get_by_text("CSV", exact=True)
+        if await csv_option.count() > 0 and await csv_option.first.is_visible():
+            await csv_option.first.click()
+        async with page.expect_download(timeout=120_000) as download_info:
+            await page.get_by_role("button", name="Export").click()
+        download = await download_info.value
+        await download.save_as(BILLS_PATH)
+        return BILLS_PATH
+    except Exception:
+        log.warning(
+            "Could not export bill totals -- skipping the cost statistic this run",
+            exc_info=True,
+        )
+        return None
 
 
 # ─── CSV parsing ───────────────────────────────────────────────────────────────
@@ -257,6 +295,9 @@ def parse_hourly_totals(zip_path):
     lines = raw.splitlines()
     header_idx = next(i for i, line in enumerate(lines) if line.startswith("TYPE,DATE"))
     reader = csv.DictReader(lines[header_idx:])
+    # Logged so it's visible whether this account's export carries anything
+    # beyond usage (e.g. a COST column) -- not confirmed for AES Ohio.
+    log.info("Export columns: %s", reader.fieldnames)
 
     readings = {}
     for row in reader:
@@ -281,169 +322,132 @@ def parse_hourly_totals(zip_path):
     return hourly_totals
 
 
+def _parse_money(text):
+    """'$198.51 ' -> 198.51; '($5.00)' or '-$5.00' -> -5.0; None if empty."""
+    if text is None:
+        return None
+    cleaned = text.strip()
+    negative = cleaned.startswith("(") or cleaned.startswith("-")
+    cleaned = cleaned.strip("()-").replace("$", "").replace(",", "").strip()
+    try:
+        value = float(cleaned)
+    except ValueError:
+        return None
+    return -value if negative else value
+
+
+def parse_bill_totals(path):
+    """[{start, end, kwh, cost}] from the bill-totals export, oldest first.
+
+    `start` and `end` are inclusive dates: consecutive bills run e.g.
+    9/17/24-10/16/24, then 10/17/24-11/12/24.
+    """
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as z:
+            csv_name = next(n for n in z.namelist() if n.lower().endswith(".csv"))
+            raw = z.read(csv_name).decode("utf-8-sig")
+    else:
+        with open(path, encoding="utf-8-sig") as f:
+            raw = f.read()
+
+    lines = raw.splitlines()
+    header_idx = next(i for i, line in enumerate(lines) if line.startswith("TYPE,START DATE"))
+    bills = []
+    for row in csv.DictReader(lines[header_idx:]):
+        if not (row.get("TYPE") or "").endswith("billing"):
+            continue
+        try:
+            bill = {
+                "start": _parse_export_date(row["START DATE"].strip()),
+                "end": _parse_export_date(row["END DATE"].strip()),
+                "kwh": float(row["USAGE (kWh)"].replace(",", "")),
+                "cost": _parse_money(row["COST"]),
+            }
+        except (KeyError, ValueError, AttributeError):
+            log.warning("Skipping unreadable bill row: %r", row)
+            continue
+        if bill["cost"] is None or bill["kwh"] <= 0:
+            log.warning("Skipping bill row without usable kWh/cost: %r", row)
+            continue
+        bills.append(bill)
+    return sorted(bills, key=lambda b: b["start"])
+
+
 # ─── Statistics import ─────────────────────────────────────────────────────────
 #
 # HA's `recorder/import_statistics` is WebSocket-only (there is no REST
 # service for it), and requires `sum` to be a monotonically increasing
 # cumulative running total -- not the discrete per-hour kWh amount -- since
 # the Energy Dashboard computes displayed consumption as the delta between
-# consecutive `sum` values. A local ledger in /share tracks that running
-# total across runs (the container has no in-memory state between runs, and
-# is the only persistent storage this add-on has). Re-submitting an hour
-# that already exists safely overwrites it, so recomputing and resubmitting
-# this run's whole overlap window every time is safe and self-correcting if
-# AES revises a recent hour's value.
+# consecutive `sum` values.
+#
+# Each run builds its window's sums from 0 and then continues them from the
+# total HA already holds for the hour before the window (see
+# _last_sum_before / _rebase_sums). Earlier versions kept that running total
+# in a ledger file (/share/ohio_aes_state.json) instead; HA's own statistic
+# is the same number, but can't drift from what's actually imported -- a
+# lost or reset ledger restarted the total at 0 under existing history,
+# which shows as a huge jump. It also makes a larger `days_back` safe: the
+# newly exposed hours continue from whatever HA has before them.
+# Re-submitting an hour that already exists safely overwrites it, so
+# resubmitting this run's whole overlap window is self-correcting if AES
+# revises a recent hour's value.
 
-def load_state():
-    try:
-        with open(STATE_PATH) as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {"schema_version": 1, "hours": {}, "high_water_hour": None, "high_water_sum": 0.0}
-
-
-def save_state(state):
-    tmp_path = f"{STATE_PATH}.tmp"
-    with open(tmp_path, "w") as f:
-        json.dump(state, f)
-    os.replace(tmp_path, STATE_PATH)
+def _localize(hour, tz):
+    return datetime.fromisoformat(hour).replace(tzinfo=tz)
 
 
-def trim_state_hours(state, retention_days):
-    cutoff = datetime.now() - timedelta(days=retention_days)
-    state["hours"] = {
-        hour: data for hour, data in state["hours"].items()
-        if datetime.fromisoformat(hour) >= cutoff
-    }
-    return state
-
-
-def resolve_anchor(state, earliest_hour):
-    # If this run's window starts exactly at an hour we already have local
-    # history for (the common case, since days_back windows overlap by
-    # design), back out that hour's own contribution to get the baseline
-    # immediately before it -- rather than searching for a *strictly earlier*
-    # local hour, which usually won't exist for exactly the preceding hour.
-    if earliest_hour in state["hours"]:
-        prior = state["hours"][earliest_hour]
-        return earliest_hour, round(prior["sum"] - prior["kwh"], 3)
-
-    # Otherwise, most recent locally-known hour strictly before this run's
-    # window -- its sum is the correct baseline to accumulate from.
-    earlier_hours = [h for h in state["hours"] if h < earliest_hour]
-    if earlier_hours:
-        anchor_hour = max(earlier_hours)
-        return anchor_hour, state["hours"][anchor_hour]["sum"]
-
-    high_water_hour = state.get("high_water_hour")
-    high_water_sum = state.get("high_water_sum", 0.0)
-    if high_water_hour and high_water_hour < earliest_hour:
-        # Local per-hour retention has aged out past this point, but we know a
-        # later cumulative sum exists -- resume from it. Only valid when the
-        # high-water hour genuinely precedes this window (a real gap, e.g. the
-        # add-on was down a while); otherwise this window's own hours already
-        # cover everything up to high-water and recomputing from 0 below
-        # reconstructs the same sums it produced last time.
-        log.warning(
-            "No local hourly history before %s; resuming from high-water hour %s "
-            "(any gap between them is treated as 0 kWh)",
-            earliest_hour, high_water_hour,
-        )
-        return high_water_hour, high_water_sum
-
-    if not high_water_hour:
-        log.warning("No prior statistics state found -- starting cumulative total at 0.0 from %s", earliest_hour)
-    return None, 0.0
-
-
-def compute_statistics_entries(hourly_totals, state):
-    if not hourly_totals:
-        return [], state
-
-    hours = dict(state.get("hours", {}))
-
-    # Never let a widened export window (e.g. `days_back` increased, then the
-    # app restarted) reach further into the past than what we've already
-    # established a reliable cumulative baseline for. There's no valid
-    # anchor for hours older than our local retention, and recomputing them
-    # from scratch would corrupt the existing (much larger) cumulative sum
-    # for every hour after them -- a documented limitation, not a bug:
-    # increasing `days_back` doesn't backfill history it newly exposes.
-    if hours:
-        earliest_known = min(hours)
-        skipped = sorted(h for h in hourly_totals if h < earliest_known)
-        if skipped:
-            log.warning(
-                "Ignoring %d hour(s) before %s (earliest hour with a known cumulative "
-                "baseline) -- likely 'days_back' was increased; these can't be safely "
-                "backfilled without corrupting already-imported statistics",
-                len(skipped), earliest_known,
-            )
-            hourly_totals = {h: v for h, v in hourly_totals.items() if h >= earliest_known}
-            if not hourly_totals:
-                return [], state
-
-    earliest_hour = min(hourly_totals)
-    _, running = resolve_anchor(state, earliest_hour)
-
+def compute_statistics_entries(hourly_totals, tz):
+    """Hourly usage entries, with `sum` starting at 0 before the first hour."""
     entries = []
+    running = 0.0
     for hour in sorted(hourly_totals):
-        running = round(running + hourly_totals[hour], 3)
-        hours[hour] = {"kwh": hourly_totals[hour], "sum": running}
-        entries.append({"start": hour, "state": hourly_totals[hour], "sum": running})
-
-    latest_hour = max(hourly_totals)
-    high_water_hour = state.get("high_water_hour")
-    high_water_sum = state.get("high_water_sum", 0.0)
-    if not high_water_hour or latest_hour > high_water_hour:
-        high_water_hour = latest_hour
-        high_water_sum = hours[latest_hour]["sum"]
-
-    new_state = {
-        "schema_version": 1,
-        "hours": hours,
-        "high_water_hour": high_water_hour,
-        "high_water_sum": high_water_sum,
-    }
-    return entries, new_state
+        running += hourly_totals[hour]
+        entries.append({
+            "start": _localize(hour, tz).isoformat(),
+            "state": round(hourly_totals[hour], 3),
+            "sum": round(running, 3),
+        })
+    return entries
 
 
-async def get_ha_time_zone():
+async def get_ha_config():
     headers = {"Authorization": f"Bearer {SUPERVISOR_TOKEN}"}
     async with aiohttp.ClientSession() as session:
         async with session.get(f"{SUPERVISOR_API_BASE}/config", headers=headers) as resp:
             resp.raise_for_status()
-            data = await resp.json()
-    return ZoneInfo(data["time_zone"])
+            return await resp.json()
 
 
-async def import_hourly_statistics(entries, tz):
-    if not entries:
-        return
+def _stat_start_to_datetime(value):
+    # HA returns `start` as epoch milliseconds (2023.3+) or an ISO string.
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value / 1000, tz=timezone.utc)
+    return datetime.fromisoformat(value)
 
-    stats = [
-        {
-            "start": datetime.fromisoformat(entry["start"]).replace(tzinfo=tz).isoformat(),
-            "state": entry["state"],
-            "sum": entry["sum"],
-        }
-        for entry in entries
-    ]
-    command = {
-        "id": 1,
-        "type": "recorder/import_statistics",
-        "metadata": {
-            "has_sum": True,
-            "name": "AES Ohio Hourly Usage",
-            "source": "ohio_aes",
-            "statistic_id": STATISTIC_ID,
-            "unit_of_measurement": "kWh",
-            "mean_type": 0,
-            "unit_class": "energy",
-        },
-        "stats": stats,
-    }
 
+class _HAWebSocket:
+    """An authenticated HA WebSocket connection with incrementing message ids."""
+
+    def __init__(self, ws):
+        self._ws = ws
+        self._next_id = 1
+
+    async def call(self, payload):
+        msg_id = self._next_id
+        self._next_id += 1
+        await self._ws.send_json({"id": msg_id, **payload})
+        while True:
+            result = await self._ws.receive_json()
+            if result.get("id") == msg_id and result.get("type") == "result":
+                break
+        if not result.get("success"):
+            raise RuntimeError(f"{payload.get('type')} failed: {result}")
+        return result.get("result")
+
+
+@contextlib.asynccontextmanager
+async def _ha_websocket():
     headers = {"Authorization": f"Bearer {SUPERVISOR_TOKEN}"}
     async with aiohttp.ClientSession() as session:
         async with session.ws_connect(SUPERVISOR_WS_URL, headers=headers) as ws:
@@ -455,32 +459,215 @@ async def import_hourly_statistics(entries, tz):
             auth_result = await ws.receive_json()
             if auth_result.get("type") != "auth_ok":
                 raise RuntimeError(f"HA WebSocket auth failed: {auth_result}")
+            yield _HAWebSocket(ws)
 
-            await ws.send_json(command)
-            result = await ws.receive_json()
-            if not result.get("success"):
-                raise RuntimeError(f"recorder/import_statistics failed: {result}")
+
+async def _query_sums(ha, statistic_id, period, start, end):
+    result = await ha.call({
+        "type": "recorder/statistics_during_period",
+        "start_time": start.isoformat(),
+        "end_time": end.isoformat(),
+        "statistic_ids": [statistic_id],
+        "period": period,
+        "types": ["sum"],
+    })
+    rows = [r for r in (result or {}).get(statistic_id, []) if r.get("sum") is not None]
+    return sorted(
+        ((_stat_start_to_datetime(r["start"]), float(r["sum"])) for r in rows),
+        key=lambda pair: pair[0],
+    )
+
+
+async def _last_sum_before(ha, statistic_id, before):
+    """The (start, sum) of the statistic's last hour starting before
+    `before`, or None if there isn't one.
+
+    Normally that's the hour right before this run's window, found in a
+    short hourly query. After a longer gap, a daily query over up to ~2
+    years finds the last day with data (cheap, unlike hourly rows over the
+    same span), then an hourly query within that day finds its last hour.
+    """
+    rows = await _query_sums(ha, statistic_id, "hour", before - timedelta(days=3), before)
+    if rows:
+        return rows[-1]
+    days = await _query_sums(ha, statistic_id, "day", before - timedelta(days=800), before)
+    if not days:
+        return None
+    day_start, day_sum = days[-1]
+    rows = await _query_sums(ha, statistic_id, "hour", day_start, min(day_start + timedelta(days=1), before))
+    return rows[-1] if rows else (day_start, day_sum)
+
+
+def _rebase_sums(entries, statistic_id, prior):
+    """Continue the entries' sums (which start at 0) from the statistic's
+    existing running total, or leave them starting at 0 if there is none."""
+    first_start = datetime.fromisoformat(entries[0]["start"])
+    if prior is None:
+        log.info(
+            "No earlier %s statistics in Home Assistant -- starting the "
+            "running total at 0 from %s", statistic_id, first_start,
+        )
+        return
+    prior_start, prior_sum = prior
+    # In UTC: same-zone datetime arithmetic is wall-clock arithmetic, which
+    # would be an hour off across a DST change.
+    expected = first_start.astimezone(timezone.utc) - timedelta(hours=1)
+    if prior_start != expected:
+        log.warning(
+            "The last existing %s entry is from %s, not the hour before this "
+            "run's first hour (%s) -- the hours in between won't show in Home "
+            "Assistant. Raise days_back for one run to cover that gap.",
+            statistic_id, prior_start.astimezone(first_start.tzinfo), first_start,
+        )
+    for entry in entries:
+        entry["sum"] = round(entry["sum"] + prior_sum, 4)
+
+
+async def import_statistic(ha, metadata, entries):
+    if not entries:
+        return
+    first_start = datetime.fromisoformat(entries[0]["start"])
+    prior = await _last_sum_before(ha, metadata["statistic_id"], first_start)
+    _rebase_sums(entries, metadata["statistic_id"], prior)
+    await ha.call({
+        "type": "recorder/import_statistics",
+        "metadata": {"has_sum": True, "source": "ohio_aes", "mean_type": 0, **metadata},
+        "stats": entries,
+    })
+    log.info(
+        "Imported %d %s entries (%s .. %s)",
+        len(entries), metadata["statistic_id"], entries[0]["start"], entries[-1]["start"],
+    )
+
+
+def _bill_rate_for(day, bills):
+    """$/kWh for a local date: the average price of the bill covering it,
+    the latest bill's for days after it (an estimate until the next bill),
+    or None before the first bill."""
+    for bill in bills:
+        if bill["start"] <= day <= bill["end"]:
+            return bill["cost"] / bill["kwh"]
+    if day > bills[-1]["end"]:
+        return bills[-1]["cost"] / bills[-1]["kwh"]
+    return None
+
+
+async def import_bill_cost(ha, bills, tz):
+    """Import the cost statistic: each hour's kWh (from the usage statistic
+    already in HA) times its bill's average price.
+
+    The average price is the bill's total cost divided by its kWh, so rate
+    changes, fixed charges, riders, taxes and credits are all included, and
+    a billing period's hours add up to that bill (give or take differences
+    between interval data and billed kWh). Hours since the latest bill use
+    its price as an estimate; every run recomputes from the latest bill's
+    start, so they're corrected once the next bill appears. A first run
+    (no cost statistic yet) computes cost for all usage the bills cover.
+    """
+    cost_start = datetime.combine(bills[-1]["start"], datetime.min.time()).replace(tzinfo=tz)
+    prior = await _last_sum_before(ha, COST_STATISTIC_ID, cost_start)
+    if prior is None:
+        cost_start = datetime.combine(bills[0]["start"], datetime.min.time()).replace(tzinfo=tz)
+        log.info("No earlier %s statistics -- computing cost back to the first bill (%s)",
+                 COST_STATISTIC_ID, bills[0]["start"])
+
+    # Hourly usage is the difference between consecutive usage sums. The
+    # baseline is the last usage sum before cost_start, even across a gap
+    # (0 if the usage statistic starts inside this range, since its running
+    # total starts at 0).
+    usage_prior = await _last_sum_before(ha, STATISTIC_ID, cost_start)
+    prev_sum = usage_prior[1] if usage_prior else 0.0
+    rows = await _query_sums(
+        ha, STATISTIC_ID, "hour", cost_start, datetime.now(timezone.utc) + timedelta(days=1),
+    )
+    entries = []
+    running = 0.0
+    for start, usage_sum in rows:
+        kwh = usage_sum - prev_sum
+        prev_sum = usage_sum
+        rate = _bill_rate_for(start.astimezone(tz).date(), bills)
+        if rate is None:
+            continue
+        # Rounded before summing, so a re-run that continues from a stored
+        # (rounded) total reproduces exactly the same sums.
+        cost = round(kwh * rate, 4)
+        running += cost
+        entries.append({
+            "start": start.astimezone(tz).isoformat(),
+            "state": cost,
+            "sum": round(running, 4),
+        })
+    if not entries:
+        log.info("No usage in Home Assistant covered by a bill yet -- no cost to import")
+        return
+    _rebase_sums(entries, COST_STATISTIC_ID, prior)
+    await ha.call({
+        "type": "recorder/import_statistics",
+        "metadata": {"has_sum": True, "source": "ohio_aes", "mean_type": 0, **COST_METADATA},
+        "stats": entries,
+    })
+    log.info(
+        "Imported %d %s entries (%s .. %s; latest bill %s-%s at $%.4f/kWh)",
+        len(entries), COST_STATISTIC_ID, entries[0]["start"], entries[-1]["start"],
+        bills[-1]["start"], bills[-1]["end"], bills[-1]["cost"] / bills[-1]["kwh"],
+    )
+
+
+USAGE_METADATA = {
+    "statistic_id": STATISTIC_ID,
+    "name": "AES Ohio Hourly Usage",
+    "unit_of_measurement": "kWh",
+    "unit_class": "energy",
+}
+COST_METADATA = {
+    "statistic_id": COST_STATISTIC_ID,
+    "name": "AES Ohio Cost",
+    "unit_of_measurement": COST_CURRENCY,
+    "unit_class": None,
+}
 
 
 # ─── Entry point ───────────────────────────────────────────────────────────────
 
 async def main():
-    zip_path = await download_usage_export()
+    zip_path, bills_path = await download_usage_export()
     hourly_totals = parse_hourly_totals(zip_path)
     if not hourly_totals:
         log.warning("No hourly usage data parsed, nothing to import")
         return
 
-    state = load_state()
-    entries, new_state = compute_statistics_entries(hourly_totals, state)
-
     try:
         if not SUPERVISOR_TOKEN:
             raise RuntimeError("SUPERVISOR_TOKEN not set -- is 'homeassistant_api: true' configured?")
-        tz = await get_ha_time_zone()
-        await import_hourly_statistics(entries, tz)
-        save_state(trim_state_hours(new_state, STATS_RETENTION_DAYS))
-        log.info("Imported %d hourly statistics entries (%s .. %s)", len(entries), entries[0]["start"], entries[-1]["start"])
+        ha_config = await get_ha_config()
+        tz = ZoneInfo(ha_config["time_zone"])
+        entries = compute_statistics_entries(hourly_totals, tz)
+        bills = []
+        if bills_path:
+            try:
+                bills = parse_bill_totals(bills_path)
+            except Exception:
+                log.warning("Could not read the bill-totals export -- skipping cost this run", exc_info=True)
+
+        async with _ha_websocket() as ha:
+            await import_statistic(ha, USAGE_METADATA, entries)
+            if bills:
+                # A cost problem must never cost the usage import, which has
+                # already succeeded at this point.
+                try:
+                    await import_bill_cost(ha, bills, tz)
+                except Exception:
+                    log.exception("Cost statistic import failed -- will retry next run")
+                ha_currency = ha_config.get("currency")
+                if ha_currency and ha_currency != COST_CURRENCY:
+                    log.warning(
+                        "Home Assistant's currency is %s, but the cost statistic "
+                        "is in %s -- the Energy Dashboard only offers cost "
+                        "statistics in its own currency, so %s won't be "
+                        "selectable until Settings -> System -> General -> "
+                        "Currency is %s.",
+                        ha_currency, COST_CURRENCY, COST_STATISTIC_ID, COST_CURRENCY,
+                    )
     except Exception:
         log.exception("Statistics import failed -- will retry next run")
 

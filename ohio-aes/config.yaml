@@ -1,6 +1,6 @@
 name: "AES Ohio Energy Usage"
 description: "Downloads your electricity usage and imports it into Home Assistant"
-version: "0.2.7"
+version: "0.3.0"
 slug: "ohio_aes"
 # Prebuilt by .github/workflows/build.yml for each version. Push the
 # version change and let that workflow finish before updating in HA.
@@ -22,6 +22,4 @@ schema:
   aes_password: password
   days_back: int(1,30)
   run_interval_hours: int(1,24)
-map:
-  - share:rw
 logger: true
