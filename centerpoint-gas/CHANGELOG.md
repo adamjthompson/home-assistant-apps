@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.16
+
+- Fixed a huge first bar in the Energy Dashboard (GitHub issue #4). The statistic's running total was the absolute meter reading, and Home Assistant counts a statistic's first value in full, so the first imported day showed the meter's entire reading (e.g. 1,346 CCF) as usage and the dashboard total equalled the latest meter reading. Each run now continues from the total Home Assistant already has (starting at 0 on a first import). Installs whose first import is inside the current `cycles_back` window are fixed by the next run; older installs keep their existing values, see the README for a one-time fix.
+- Logs a warning if the last imported day is older than the import window, since usage in that gap won't show; raising `cycles_back` for one run fills it.
+- README: explains why monthly bars don't match the billing table row for row.
+
 ## 0.4.15
 
 - Fixed Authorized User logins failing with "Could not find the 'View Usage' link". After login, the app reloaded the site root, which for an Authorized User shows a welcome page with no account selected. The app now stays on the account summary that login lands on. When a later run starts on that welcome page, it opens the account summary saved from the last successful run (`/data/centerpoint_account_url.txt`), or picks the account from **Account(s)**.

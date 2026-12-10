@@ -1,6 +1,6 @@
 name: "CenterPoint Energy Gas Usage"
 description: "Downloads your natural gas usage and into Home Assistant"
-version: "0.4.15"
+version: "0.4.16"
 slug: "centerpoint_gas"
 # Prebuilt by .github/workflows/build.yml for each version. Push the
 # version change and let that workflow finish before updating in HA.

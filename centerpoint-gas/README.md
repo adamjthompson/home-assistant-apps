@@ -36,14 +36,19 @@ of the calendar month.
 Since CenterPoint only ever gives us one cumulative reading per cycle, each
 cycle's usage is spread evenly across the days between reads (an estimate,
 logged as such. There's no real information about how usage actually
-varied day to day within a cycle). Each day's cumulative total still lands
-exactly on the real meter reading at the cycle's actual boundary date, so
-weekly/monthly Energy Dashboard views (which just sum whatever's in range)
-are accurate either way. This only changes what the *daily* view looks
-like, turning one big spike every ~30 days into a continuous (flat, within
-each cycle) daily usage line. The oldest available row has no prior reading
-to anchor a cycle length against, so it's imported as a single-day entry on
-its own reading date instead.
+varied day to day within a cycle). Each cycle's total still lands exactly
+on the real meter-read date, so weekly/monthly Energy Dashboard views
+(which just sum whatever's in range) are accurate either way. This only
+changes what the *daily* view looks like, turning one big spike every ~30
+days into a continuous (flat, within each cycle) daily usage line. The
+oldest available row has no prior reading to anchor a cycle length
+against, so it's imported as a single-day entry on its own reading date
+instead.
+
+**Monthly bars won't match the billing table row for row.** A row's
+`Reading Date` ends its cycle, so a "Dec 03" row (say 32 CCF from Oct 30)
+is mostly November usage: the Energy Dashboard shows about 3 days of it in
+December and the rest in November. Totals over the same dates do match.
 
 ### Login and 2FA
 
@@ -275,12 +280,24 @@ works" above). To use it:
 2. Under "Gas consumption", add a source and select
    **CenterPoint Gas Usage (CCF)** (`centerpoint_gas:cycle_usage_ccf`)
 
-Because each day's cumulative total is computed fresh from the real,
-absolute meter readings each run (not built up from a locally-tracked
-running total), re-running with any `cycles_back` value is always safe --
-HA overwrites existing entries by date rather than duplicating them, and
-there's no equivalent of the "widening `days_back` can corrupt history"
-caveat that applies to interval-based statistics. **If you installed a
+Each run continues the running total Home Assistant already has for this
+statistic (starting from 0 on the very first import), computed from the
+real meter readings, so re-running with any `cycles_back` value is safe --
+HA overwrites existing entries by date rather than duplicating them. If the
+container or app was stopped long enough that its last import is older
+than the `cycles_back` window, the log warns about the gap; raise
+`cycles_back` for one run to fill it.
+
+**If you installed a version before 0.4.16** and the Energy Dashboard shows
+one huge bar (roughly your whole meter reading, e.g. 1,300+ CCF) in the
+month of your first import, that's a bug those versions had: they stored
+the absolute meter reading, and Home Assistant counts the first value in
+full. If your first import is inside the current `cycles_back` window
+(e.g. you installed within the last 3 cycles), the next run fixes it by
+itself. Otherwise, fix it once in **Developer Tools → Statistics**: find
+`centerpoint_gas:cycle_usage_ccf`, use its adjust-sum button on the first
+imported hour, and change that hour's value to its real usage (the first
+day's share of that cycle, or 0). **If you installed a
 version before 0.4.0**, the cycles it already imported were inflated by
 ~3.7% (see CHANGELOG 0.4.0) -- temporarily raise `cycles_back` once to
 re-cover and overwrite them with correct values.

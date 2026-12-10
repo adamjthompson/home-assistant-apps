@@ -1157,12 +1157,96 @@ async def get_ha_time_zone():
     return ZoneInfo(data["time_zone"])
 
 
-async def import_cycle_statistics(entries):
+# How far back to look for this statistic's existing running total before an
+# import. The billing table holds at most 24 rows (~2 years), so a window
+# this long always reaches whatever an earlier run imported.
+_PRIOR_SUM_LOOKBACK_DAYS = 800
+
+
+def _stat_start_to_datetime(value):
+    # HA returns `start` as epoch milliseconds (2023.3+) or an ISO string.
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value / 1000, tz=timezone.utc)
+    return datetime.fromisoformat(value)
+
+
+async def _ha_ws_call(ws, msg_id, payload):
+    await ws.send_json({"id": msg_id, **payload})
+    while True:
+        result = await ws.receive_json()
+        if result.get("id") == msg_id and result.get("type") == "result":
+            break
+    if not result.get("success"):
+        raise RuntimeError(f"{payload.get('type')} failed: {result}")
+    return result.get("result")
+
+
+async def _last_sum_before(ws, before):
+    """The (start, sum) of this statistic's last entry starting before
+    `before`, or None if there isn't one."""
+    result = await _ha_ws_call(ws, 1, {
+        "type": "recorder/statistics_during_period",
+        "start_time": (before - timedelta(days=_PRIOR_SUM_LOOKBACK_DAYS)).isoformat(),
+        "end_time": before.isoformat(),
+        "statistic_ids": [STATISTIC_ID],
+        "period": "hour",
+        "types": ["sum"],
+    })
+    rows = [r for r in (result or {}).get(STATISTIC_ID, []) if r.get("sum") is not None]
+    if not rows:
+        return None
+    last = max(rows, key=lambda r: _stat_start_to_datetime(r["start"]))
+    return _stat_start_to_datetime(last["start"]), float(last["sum"])
+
+
+def _rebase_sums(entries, baseline_reading, prior, tz):
+    """Shift each entry's `sum` from the absolute meter reading onto the
+    statistic's own running total.
+
+    Confirmed via a user report (GitHub issue #4): the Energy Dashboard
+    counts a statistic's *first* `sum` in full as consumption. Earlier
+    versions imported the absolute meter reading as `sum`, so the first
+    imported day showed the meter's entire lifetime reading (~1,340 CCF on
+    that account) as one day's usage, and the dashboard total was just the
+    latest meter reading.
+
+    `baseline_reading` is the meter reading just before the first entry.
+    With no earlier statistics (`prior` is None) the running total starts
+    at 0 there. Otherwise it continues from the existing total, so entries
+    an earlier run imported keep the same values when re-imported -- and an
+    install whose history starts inside this import window (like the one in
+    the report) gets rebased from 0 on its next run, which fixes it.
+    """
+    first_start = datetime.fromisoformat(entries[0]["start"])
+    if prior is None:
+        offset = -baseline_reading
+        log.info(
+            "No earlier %s statistics in Home Assistant -- starting the "
+            "running total at 0 on %s", STATISTIC_ID, first_start.date(),
+        )
+    else:
+        prior_start, prior_sum = prior
+        offset = prior_sum - baseline_reading
+        expected_day = (first_start - timedelta(days=1)).date()
+        prior_day = prior_start.astimezone(tz).date()
+        if prior_day != expected_day:
+            # The previous entry isn't the day right before this window, so
+            # the usage between the two isn't in any imported entry.
+            log.warning(
+                "The last existing %s entry is from %s, not %s -- usage in "
+                "between won't show in Home Assistant. Raise cycles_back for "
+                "one run so the import covers that gap.",
+                STATISTIC_ID, prior_day, expected_day,
+            )
+    for entry in entries:
+        entry["sum"] = round(entry["sum"] + offset, 3)
+
+
+async def import_cycle_statistics(entries, baseline_reading, tz):
     if not entries:
         return
 
     command = {
-        "id": 1,
         "type": "recorder/import_statistics",
         "metadata": {
             "has_sum": True,
@@ -1188,10 +1272,11 @@ async def import_cycle_statistics(entries):
             if auth_result.get("type") != "auth_ok":
                 raise RuntimeError(f"HA WebSocket auth failed: {auth_result}")
 
-            await ws.send_json(command)
-            result = await ws.receive_json()
-            if not result.get("success"):
-                raise RuntimeError(f"recorder/import_statistics failed: {result}")
+            first_start = datetime.fromisoformat(entries[0]["start"])
+            prior = await _last_sum_before(ws, first_start)
+            _rebase_sums(entries, baseline_reading, prior, tz)
+
+            await _ha_ws_call(ws, 2, command)
 
 
 # ─── Entry point ───────────────────────────────────────────────────────────────
@@ -1222,7 +1307,12 @@ async def main():
             # exists to give the oldest cycle we care about a real prior
             # reading to spread against, not something we want to submit.
             entries = entries[1:]
-        await import_cycle_statistics(entries)
+            baseline_reading = windowed_rows[0]["meter_reading"]
+        else:
+            # The oldest row is submitted as a single-day entry carrying its
+            # whole cycle's usage, so the meter stood that much lower before.
+            baseline_reading = windowed_rows[0]["meter_reading"] - windowed_rows[0]["ccf"]
+        await import_cycle_statistics(entries, baseline_reading, tz)
         log.info(
             "Imported %d billing-cycle statistics entries (%s .. %s)",
             len(entries), entries[0]["start"], entries[-1]["start"],
