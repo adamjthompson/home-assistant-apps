@@ -4,7 +4,7 @@ Logs into your Ooma account, reads your recent call log, and updates a Home Assi
 
 ## How it works
 
-Ooma's customer portal (`my.ooma.com`) sits behind Cloudflare, so a plain HTTP client (or even a plain headless browser) gets blocked before ever reaching the login page. This add-on talks to[FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) (a proxy that drives a specially-patched Chromium to solve Cloudflare's challenge) to get past that.
+Ooma's customer portal (`my.ooma.com`) sits behind Cloudflare, so a plain HTTP client (or even a plain headless browser) gets blocked before ever reaching the login page. This add-on talks to [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) (a proxy that drives a specially-patched Chromium to solve Cloudflare's challenge) to get past that.
 
 **This add-on does not bundle or run FlareSolverr itself. You point it at an existing FlareSolverr instance you already run** (`flaresolverr_url`).
 
