@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.3
+
+- Fixed `sensor.ooma_call_feed` staying empty or out of date after Home Assistant restarts until the app was restarted by hand. Home Assistant doesn't keep a state written through its REST API across a restart, and a Core restart doesn't restart this app, so the sensor stayed empty until the next scheduled run. The app now saves the last result to `/data`, checks the sensor every 30 seconds between runs, and writes it again within about 30 seconds of a restart. This doesn't log in to Ooma again. After a host reboot, the app also waits for Home Assistant to finish starting before writing the sensor.
+
 ## 0.2.2
 
 - Home Assistant now downloads a prebuilt image instead of building the app on your device, so installs and updates are faster. No configuration changes.

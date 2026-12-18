@@ -220,23 +220,46 @@ def parse_call_logs_html(html):
 
 # ─── Home Assistant sensor update ───────────────────────────────────────────────
 
-async def get_ha_time_zone(session):
-    headers = {"Authorization": f"Bearer {SUPERVISOR_TOKEN}"}
-    async with session.get(f"{SUPERVISOR_API_BASE}/config", headers=headers) as resp:
-        resp.raise_for_status()
-        data = await resp.json()
-    return ZoneInfo(data["time_zone"])
+# States written via POST /api/states live only in Core's in-memory state
+# machine: a Core restart (which doesn't restart this app) wipes them, and
+# on a host reboot this app starts before Core is up. So the last body
+# written is cached here, and between runs `--watch` re-pushes it whenever
+# the sensor goes missing or no longer holds what this app wrote.
+STATE_CACHE_PATH = "/data/last_sensor_state.json"
+WATCH_POLL_SECONDS = 30
+CORE_WAIT_SECONDS = 600
 
 
-async def update_ha_sensor(session, result, tz):
+def _ha_headers():
+    return {"Authorization": f"Bearer {SUPERVISOR_TOKEN}", "Content-Type": "application/json"}
+
+
+async def wait_for_ha_config(session):
+    """Return Core's /api/config once Core is reachable and fully started."""
+    deadline = asyncio.get_running_loop().time() + CORE_WAIT_SECONDS
+    last_error = None
+    while asyncio.get_running_loop().time() < deadline:
+        try:
+            async with session.get(f"{SUPERVISOR_API_BASE}/config", headers=_ha_headers()) as resp:
+                resp.raise_for_status()
+                data = await resp.json()
+            if data.get("state", "RUNNING") == "RUNNING":
+                return data
+            last_error = f"Home Assistant state is {data.get('state')}"
+        except Exception as e:
+            last_error = e
+        log.info("Waiting for Home Assistant to finish starting (%s)", last_error)
+        await asyncio.sleep(10)
+    raise RuntimeError(f"Home Assistant not ready after {CORE_WAIT_SECONDS}s: {last_error}")
+
+
+def build_sensor_body(result, tz):
     # Matches the shape of the user's existing MQTT-triggered template
     # sensor exactly (state = last-updated timestamp, attributes carry the
     # real data), on the same entity ID, so the existing dashboard card
     # needs no changes.
-    state = datetime.now(tz).strftime("%Y-%m-%d %H:%M")
-    headers = {"Authorization": f"Bearer {SUPERVISOR_TOKEN}", "Content-Type": "application/json"}
-    body = {
-        "state": state,
+    return {
+        "state": datetime.now(tz).strftime("%Y-%m-%d %H:%M"),
         "attributes": {
             "calls": result["calls"],
             "count": result["count"],
@@ -245,15 +268,77 @@ async def update_ha_sensor(session, result, tz):
             "icon": "mdi:phone-log",
         },
     }
+
+
+def save_cached_body(body):
+    try:
+        with open(STATE_CACHE_PATH, "w") as f:
+            json.dump(body, f)
+    except OSError as e:
+        log.warning("Could not cache sensor state to %s: %s", STATE_CACHE_PATH, e)
+
+
+def load_cached_body():
+    try:
+        with open(STATE_CACHE_PATH) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+async def post_sensor_body(session, body):
     async with session.post(
-        f"{SUPERVISOR_API_BASE}/states/{SENSOR_ENTITY_ID}", headers=headers, json=body
+        f"{SUPERVISOR_API_BASE}/states/{SENSOR_ENTITY_ID}", headers=_ha_headers(), json=body
     ) as resp:
         resp.raise_for_status()
+
+
+async def sensor_matches(session, body):
+    async with session.get(
+        f"{SUPERVISOR_API_BASE}/states/{SENSOR_ENTITY_ID}", headers=_ha_headers()
+    ) as resp:
+        if resp.status == 404:
+            return False
+        resp.raise_for_status()
+        current = await resp.json()
+    return (
+        current.get("state") == body["state"]
+        and current.get("attributes", {}).get("calls") == body["attributes"]["calls"]
+    )
+
+
+async def watch(duration_seconds):
+    """Keep the sensor in place until the next fetch is due."""
+    body = load_cached_body()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + duration_seconds
+    core_down = False
+    async with aiohttp.ClientSession() as session:
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(WATCH_POLL_SECONDS, remaining))
+            if body is None:
+                continue
+            try:
+                if not await sensor_matches(session, body):
+                    await post_sensor_body(session, body)
+                    log.info("Restored %s after Home Assistant lost it", SENSOR_ENTITY_ID)
+                if core_down:
+                    log.info("Home Assistant is reachable again")
+                core_down = False
+            except Exception as e:
+                if not core_down:
+                    log.info("Home Assistant unreachable, will keep checking: %s", e)
+                core_down = True
 
 
 # ─── Entry point ───────────────────────────────────────────────────────────────
 
 async def main():
+    if not SUPERVISOR_TOKEN:
+        raise RuntimeError("SUPERVISOR_TOKEN not set -- is 'homeassistant_api: true' configured?")
     async with aiohttp.ClientSession() as session:
         log.info("Purging any existing FlareSolverr session")
         await destroy_session(session)
@@ -288,10 +373,10 @@ async def main():
         logs_html = await native_get_call_logs(session, final_cookies, user_agent)
         result = parse_call_logs_html(logs_html)
 
-        if not SUPERVISOR_TOKEN:
-            raise RuntimeError("SUPERVISOR_TOKEN not set -- is 'homeassistant_api: true' configured?")
-        tz = await get_ha_time_zone(session)
-        await update_ha_sensor(session, result, tz)
+        ha_config = await wait_for_ha_config(session)
+        body = build_sensor_body(result, ZoneInfo(ha_config["time_zone"]))
+        save_cached_body(body)
+        await post_sensor_body(session, body)
         log.info(
             "Updated %s with %d call(s), status=%s",
             SENSOR_ENTITY_ID, result["count"], result["status"],
@@ -300,7 +385,10 @@ async def main():
 
 if __name__ == "__main__":
     try:
-        asyncio.run(main())
+        if len(sys.argv) == 3 and sys.argv[1] == "--watch":
+            asyncio.run(watch(int(sys.argv[2])))
+        else:
+            asyncio.run(main())
     except Exception:
         log.exception("Run failed")
         sys.exit(1)

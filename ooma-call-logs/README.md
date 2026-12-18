@@ -50,6 +50,8 @@ Each run updates `sensor.ooma_call_feed` directly:
 - `attributes.count`: number of calls found
 - `attributes.status`: `"success"` / `"empty_table"` / `"error"`
 
+Home Assistant doesn't keep this sensor across its own restarts, so between runs the app checks the sensor every 30 seconds. If the sensor is missing or changed, the app writes the last result again from its cache, without logging in to Ooma again. If you still have the old MQTT template sensor defined for `sensor.ooma_call_feed`, remove it. Otherwise it brings back its stale state on every restart, which the app then overwrites.
+
 ## Dashboard display
 To display the call logs on your dashboard, one solution is to use the following markdown card. *Note: Requires that `card_mod` is installed also.*
 

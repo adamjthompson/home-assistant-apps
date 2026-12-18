@@ -1,6 +1,6 @@
 name: "Ooma Call Logs"
 description: "Reads your Ooma call logs and updates a Home Assistant sensor"
-version: "0.2.2"
+version: "0.2.3"
 slug: "ooma_call_logs"
 # Prebuilt by .github/workflows/build.yml for each version. Push the
 # version change and let that workflow finish before updating in HA.
